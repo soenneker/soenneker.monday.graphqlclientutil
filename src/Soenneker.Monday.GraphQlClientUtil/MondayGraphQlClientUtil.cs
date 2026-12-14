@@ -3,7 +3,7 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
-using Soenneker.Dictionaries.Singletons;
+using Soenneker.Dictionaries.SingletonKeys;
 using Soenneker.Extensions.Configuration;
 using Soenneker.Monday.GraphQlClient;
 using Soenneker.Monday.GraphQlClientUtil.Abstract;
@@ -14,7 +14,8 @@ namespace Soenneker.Monday.GraphQlClientUtil;
 /// <inheritdoc cref="IMondayGraphQlClientUtil" />
 public sealed class MondayGraphQlClientUtil : IMondayGraphQlClientUtil
 {
-    private readonly SingletonDictionary<MondayGraphQlClient> _clients;
+    private volatile Tuple<string, string>? _lastBaseUrl;
+    private readonly SingletonKeyDictionary<(string ApiKey, string BaseUrl), MondayGraphQlClient> _clients;
     private readonly IMondayGraphQlHttpClient _httpClientUtil;
     private readonly IConfiguration _configuration;
     private readonly string _baseUrl;
@@ -24,12 +25,12 @@ public sealed class MondayGraphQlClientUtil : IMondayGraphQlClientUtil
         _httpClientUtil = httpClientUtil;
         _configuration = configuration;
         _baseUrl = configuration["Monday:ClientBaseUrl"] ?? "https://api.monday.com/v2";
-        _clients = new SingletonDictionary<MondayGraphQlClient>(CreateClient);
+        _clients = new SingletonKeyDictionary<(string ApiKey, string BaseUrl), MondayGraphQlClient>(CreateClient);
     }
 
-    private async ValueTask<MondayGraphQlClient> CreateClient(string connectionKey, CancellationToken cancellationToken)
+    private async ValueTask<MondayGraphQlClient> CreateClient((string ApiKey, string BaseUrl) connectionKey, CancellationToken cancellationToken)
     {
-        (string apiKey, string baseUrl) = ParseConnectionKey(connectionKey);
+        (string apiKey, string baseUrl) = connectionKey;
         HttpClient httpClient = await _httpClientUtil.Get(apiKey, baseUrl, cancellationToken);
 
         return new MondayGraphQlClient(new GraphQlHttpClient(httpClient));
@@ -50,27 +51,26 @@ public sealed class MondayGraphQlClientUtil : IMondayGraphQlClientUtil
         ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
         ArgumentException.ThrowIfNullOrWhiteSpace(baseUrl);
 
-        string normalizedBaseUrl = new Uri(baseUrl, UriKind.Absolute).AbsoluteUri.TrimEnd('/');
+        // Cache only URI normalization. Different credentials for the same endpoint share this work.
+        Tuple<string, string>? url = _lastBaseUrl;
+        if (url == null || url.Item1 != baseUrl)
+        {
+            string normalized = new Uri(baseUrl, UriKind.Absolute).AbsoluteUri.TrimEnd('/');
+            _lastBaseUrl = url = Tuple.Create(baseUrl, normalized);
+        }
 
-        return _clients.Get(CreateConnectionKey(apiKey, normalizedBaseUrl), cancellationToken);
-    }
-
-    private static string CreateConnectionKey(string apiKey, string baseUrl) => string.Concat(apiKey, "\0", baseUrl);
-
-    private static (string ApiKey, string BaseUrl) ParseConnectionKey(string connectionKey)
-    {
-        int separatorIndex = connectionKey.IndexOf('\0');
-
-        return (connectionKey[..separatorIndex], connectionKey[(separatorIndex + 1)..]);
+        return _clients.Get((apiKey, url.Item2), cancellationToken);
     }
 
     public void Dispose()
     {
+        _lastBaseUrl = null;
         _clients.Dispose();
     }
 
     public ValueTask DisposeAsync()
     {
+        _lastBaseUrl = null;
         return _clients.DisposeAsync();
     }
 }
